@@ -60,6 +60,50 @@ NODEFUNC_TEMP_RH = 4
 NODEFUNC_TEMP_PRESSURE = 5
 NODEFUNC_TRIGGER = 6
 
+# ---------------------------------------------------------------------------
+# Sensor extraction configuration
+# ---------------------------------------------------------------------------
+# Each entry maps a sensor type constant to a list of measurement descriptors.
+#
+# Descriptor fields:
+#   name     – name passed to SensorData as the measurement key.
+#   indices  – list of (start, end) tuples used to slice the hex payload. The
+#              substrings are concatenated in order to form the full hex string.
+#   signed   – True if the value represents a signed 16‑bit integer.
+#   divide   – divisor applied to the numeric value (use 1 if no scaling).
+SENSOR_CONFIG = {
+    NODEFUNC_POWER_SINGLE: [
+        {'name': 'power1', 'indices': [(8, 10), (6, 8)], 'signed': False, 'divide': 1},
+        {'name': 'vrms',  'indices': [(12, 14), (10, 12)], 'signed': False, 'divide': 10},
+    ],
+    NODEFUNC_POWER_DOUBLE: [
+        {'name': 'power1', 'indices': [(8, 10), (6, 8)], 'signed': False, 'divide': 1},
+        {'name': 'power2', 'indices': [(12, 14), (10, 12)], 'signed': False, 'divide': 1},
+        {'name': 'vrms',  'indices': [(16, 18), (14, 16)], 'signed': False, 'divide': 10},
+    ],
+    NODEFUNC_POWER_QUAD: [
+        {'name': 'power1', 'indices': [(8, 10), (6, 8)], 'signed': False, 'divide': 1},
+        {'name': 'power2', 'indices': [(12, 14), (10, 12)], 'signed': False, 'divide': 1},
+        {'name': 'power3', 'indices': [(16, 18), (14, 16)], 'signed': False, 'divide': 1},
+        {'name': 'power4', 'indices': [(20, 22), (18, 20)], 'signed': False, 'divide': 1},
+        {'name': 'vrms',  'indices': [(24, 26), (22, 24)], 'signed': False, 'divide': 10},
+    ],
+    NODEFUNC_TEMP_RH: [
+        {'name': 'temp',   'indices': [(8, 10), (6, 8)], 'signed': True,  'divide': 100},
+        {'name': 'rh',     'indices': [(12, 14), (10, 12)], 'signed': False, 'divide': 100},
+        {'name': 'vbatt',  'indices': [(16, 18), (14, 16)], 'signed': False, 'divide': 1},
+    ],
+    NODEFUNC_TEMP_PRESSURE: [
+        {'name': 'temp',   'indices': [(8, 10), (6, 8)], 'signed': True,  'divide': 100},
+        {'name': 'pressure','indices': [(16, 18), (14, 16), (12, 14), (10, 12)], 'signed': False, 'divide': 100},
+        {'name': 'vbatt',  'indices': [(16, 18), (14, 16)], 'signed': False, 'divide': 1},
+    ],
+    NODEFUNC_TRIGGER: [
+        {'name': 'trigger', 'indices': [(6, 8)], 'signed': False, 'divide': 1},
+        {'name': 'vbatt',   'indices': [(10, 12), (8, 10)], 'signed': False, 'divide': 1},
+    ],
+}
+
 # our API server
 app = flask.Flask(__name__)
 
@@ -92,6 +136,31 @@ class SensorData(NamedTuple):
 def hello_world():
     # right now just return 'running' with a 200 status
     return 'running'
+
+
+# ---------------------------------------------------------------------------
+# Helper to parse a payload using the SENSOR_CONFIG mapping.
+# ---------------------------------------------------------------------------
+
+def _parse_payload(payload: str, radioId: int, sensType: int):
+    """Return a list of SensorData extracted from *payload* for the given sensor type.
+
+    The function looks up the specification in ``SENSOR_CONFIG`` and applies the
+    appropriate conversions.  If *sensType* is not defined in the mapping
+    the function returns an empty list.
+    """
+    rMeas = []
+    for desc in SENSOR_CONFIG.get(sensType, []):
+        # Concatenate the requested slices to get the full hex string.
+        hex_str = ''.join(payload[start:end] for start, end in desc['indices'])
+        if desc.get('signed', False):
+            value = struct.unpack('>h', bytes.fromhex(hex_str))[0]
+        else:
+            value = int(hex_str, 16)
+        if desc.get('divide', 1) != 1:
+            value = value / desc['divide']
+        rMeas.append(SensorData(radioId, desc['name'], value))
+    return rMeas
 
 
 def readConfig(confFile):
@@ -243,91 +312,9 @@ def _parse_mqtt_message(topic, payload):
             sensTypeHex = payload[4:6]
             sensType = int(sensTypeHex, 16)
 
-            # process the rest of the payload based on sensor type
-            if (sensType == NODEFUNC_POWER_SINGLE):
-                powerHex = payload[8:10] + payload[6:8]
-                power = s16(int(powerHex, 16))
-                vrmsHex = payload[12:14] + payload[10:12]
-                vrms = int(vrmsHex, 16) / 10
-
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'power1', power))
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'vrms', vrms))
-
-                return rMeas
-            elif (sensType == NODEFUNC_POWER_DOUBLE):
-                powerHex = payload[8:10] + payload[6:8]
-                power = s16(int(powerHex, 16))
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'power1', power))
-
-                powerHex = payload[12:14] + payload[10:12]
-                power = s16(int(powerHex, 16))
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'power2', power))
-
-                vrmsHex = payload[16:18] + payload[14:16]
-                vrms = int(vrmsHex, 16) / 10
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'vrms', vrms))
-
-                return rMeas
-            elif (sensType == NODEFUNC_POWER_QUAD):
-                powerHex = payload[8:10] + payload[6:8]
-                power = s16(int(powerHex, 16))
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'power1', power))
-
-                powerHex = payload[12:14] + payload[10:12]
-                power = s16(int(powerHex, 16))
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'power2', power))
-
-                powerHex = payload[16:18] + payload[14:16]
-                power = s16(int(powerHex, 16))
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'power3', power))
-
-                powerHex = payload[20:22] + payload[18:20]
-                power = s16(int(powerHex, 16))
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'power4', power))
-
-                vrmsHex = payload[24:26] + payload[22:24]
-                vrms = int(vrmsHex, 16) / 10
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'vrms', vrms))
-
-                return rMeas
-            elif (sensType == NODEFUNC_TEMP_RH):
-                tempHex = payload[8:10] + payload[6:8]
-                temp = struct.unpack('>h', bytes.fromhex(tempHex))[0] / 100
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'temp', temp))
-
-                rhHex = payload[12:14] + payload[10:12]
-                rh = int(rhHex, 16) / 100
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'rh', rh))
-
-                rhHex = payload[16:18] + payload[14:16]
-                vbatt = int(rhHex, 16)
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'vbatt', vbatt))
-
-                return rMeas
-            elif (sensType == NODEFUNC_TEMP_PRESSURE):
-                tempHex = payload[8:10] + payload[6:8]
-                temp = struct.unpack('>h', bytes.fromhex(tempHex))[0] / 100
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'temp', temp))
-
-                rhHex = payload[16:18] + payload[14:16] + payload[12:14] + payload[10:12]
-                pressure = int(rhHex, 16) / 100
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'pressure', pressure))
-
-                rhHex = payload[16:18] + payload[14:16]
-                vbatt = int(rhHex, 16)
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'vbatt', vbatt))
-
-                return rMeas
-            elif (sensType == NODEFUNC_TRIGGER):
-                rhHex = payload[6:8]
-                trigger = int(rhHex, 16)
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'trigger', trigger))
-
-                rhHex = payload[10:12] + payload[8:10]
-                vbatt = int(rhHex, 16)
-                rMeas.append(SensorData(gwMac, radioId, sensType, 'vbatt', vbatt))
-
-                return rMeas
+            # process the rest of the payload based on sensor type using configuration
+            if sensType in SENSOR_CONFIG:
+                return _parse_payload(payload, radioId, sensType)
             else:
                 # not sure what to do
                 myLog.error('Unknown sensor type received: %s - %s', topic, payload)
